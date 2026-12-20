@@ -15,6 +15,90 @@
 #include <ctime>
 #include <sstream>
 
+int MultiplyerSleepTime = 1000;
+std::string LOG_FILE_NAME = "tests.txt";
+std::string WOLF_FILE_NAME = "wolf.txt";
+const double ASSIMILATION_K = 0.1;     // k - коэффициент усвоения
+const double WOLF_FAT_MASS = 90.0;    // кг, порог "Волк жирний"
+const double DRIVER_MASS = 80.0;    // кг
+const double TEACHER_MASS = 75.0;    // кг
+const double CAR_EDIBLE_MASS = 20.0;    // кг, "съедобная" часть машины
+const double LIGHT_HIT_ENERGY = 5000.0;  // Дж, ниже - лёгкий ушиб
+const double WOLF_STRENGTH_J_PER_KG = 400.0; // предел прочности: 400 Дж на кг волка
+
+double g_wolfMass = -1.0; // текущая масса волка, кг (< 0 - ещё не задана)
+
+
+// Кинетическая энергия, Дж: E = m v^2 / 2
+double KineticEnergy(double mass, double speed) {
+    return mass * speed * speed / 2.0;
+}
+
+// Импульс, кг*м/с: p = m v
+double Momentum(double mass, double speed) {
+    return mass * speed;
+}
+
+// Предел прочности волка, Дж: чем тяжелее волк, тем он прочнее
+double WolfFatalEnergy(double wolfMass) {
+    return WOLF_STRENGTH_J_PER_KG * wolfMass;
+}
+
+// Сколько ходов волк неактивен после удара с энергией Ek.
+// Возвращает -1, если удар фатальный.
+int HitInactiveMoves(double Ek, double fatalEnergy) {
+    if (Ek >= fatalEnergy) return -1;                        // фатально
+
+    if (Ek < LIGHT_HIT_ENERGY)                               // лёгкий ушиб: 1-2 хода
+        return (Ek < LIGHT_HIT_ENERGY / 2) ? 1 : 2;
+
+    double ratio = (Ek - LIGHT_HIT_ENERGY) / (fatalEnergy - LIGHT_HIT_ENERGY);
+    int moves = 3 + static_cast<int>(ratio * 7);             // 3..10 ходов
+    return (moves > 10) ? 10 : moves;
+}
+
+// Закон сохранения массы: m_new = m_old + m_food * k
+void AddWolfMass(double foodMass, const std::string& source) {
+    if (g_wolfMass <= 0) return; // масса ещё не задана 
+    double oldMass = g_wolfMass;
+    g_wolfMass += foodMass * ASSIMILATION_K;
+    std::cout << "Волк съел (" << source << "): масса " << oldMass << " -> " << g_wolfMass << " кг\n";
+}
+
+
+//функция расчета массы волка
+extern "C" __declspec(dllexport) double WolfMass(double volume) {
+    int density = 980; //примерная плотность волка
+    return density * volume;
+}
+
+
+//Функция расчёта скорости волка
+extern "C" __declspec(dllexport) double WolfSpeed(int distance) {
+    if (g_wolfMass <= 0) { // объём спрашиваем только один раз
+        std::cout << "Введите обьем вашего волка: ";
+        double volume;
+        std::cin >> volume;
+        g_wolfMass = WolfMass(volume);
+    }
+
+    int rightBorder = 0;
+    int leftBorder = 0;
+    if (g_wolfMass > WOLF_FAT_MASS) {
+        std::cout << "Волк жирний\n";
+        rightBorder = 150;
+        leftBorder = 100;
+    }
+    else {
+        std::cout << "Волк спортсмен\n";
+        rightBorder = 100;
+        leftBorder = 20;
+    }
+
+    int time = leftBorder + std::rand() % (rightBorder - leftBorder + 1);
+    return static_cast<double>(distance) / time;
+}
+
 
 extern "C" __declspec(dllexport) int GetRandomEvent(double p1, double p2, double p3) {
     double p5 = 25.0;
@@ -141,11 +225,11 @@ extern "C" __declspec(dllexport) bool DeleteFromStorage(
 extern "C" __declspec(dllexport) void ResetStorageCount(std::atomic<int>& atomic_storage, int& mutex_storage, bool use_atomic) {
     if (use_atomic) {
         atomic_storage.store(0, std::memory_order_relaxed);
-      
+
     }
     else {
         mutex_storage = 0;
-    
+
     }
 }
 
@@ -233,7 +317,7 @@ extern "C" __declspec(dllexport) const char* getFilesWithPrefix(const char* fold
     return result.empty() ? nullptr : result.c_str();  // Возвращаем C-строку
 }
 
-extern "C" __declspec(dllexport) int isCarActive(const std::string & filePath) {
+extern "C" __declspec(dllexport) int isCarActive(const std::string& filePath) {
     std::ifstream file(filePath);
     if (!file) {
         return -1; // Ошибка открытия файла
@@ -249,7 +333,7 @@ extern "C" __declspec(dllexport) int isCarActive(const std::string & filePath) {
 
     return 1; // Строки "inactive moves: ..." нет, машина активна
 }
-extern "C" __declspec(dllexport) bool isWolfActive(const std::string & folderPath) {
+extern "C" __declspec(dllexport) bool isWolfActive(const std::string& folderPath) {
     std::string wolfFilePath = folderPath + "/" + WOLF_FILE_NAME;
     std::ifstream wolfFile(wolfFilePath);
     if (!wolfFile) {
@@ -351,7 +435,8 @@ int EatCar(const char* folderPath, const char* carFilePrefix) {
     size_t randomIndex = std::rand() % files.size();
     if (std::filesystem::remove(files[randomIndex])) {
         logEvent("Event: Wolf ate car. Car ID: " + files[randomIndex], folderPath);
-        return 1; // Успешное удаление
+        AddWolfMass(CAR_EDIBLE_MASS, "машина");
+        return 1;
     }
     return -1; // Ошибка удаления
 }
@@ -384,7 +469,8 @@ int EatDriver(const char* folderPath, const char* carFilePrefix) {
     if (File) {
         File << "inactive moves: " << inactiveMoves << "\n";
         logEvent("Event: Wolf ate driver. Car ID: " + files[randomIndex], folderPath);
-        return 1; // Успешное обновление
+        AddWolfMass(DRIVER_MASS, "водитель");
+        return 1;
     }
 
     return -1; // Ошибка открытия файла
@@ -445,21 +531,7 @@ int EatHalfBudget(const std::string& folderPath, const std::string& CommonFilePa
     return 1;
 
 }
-bool CarHitWolf(const std::string& folderPath) {
-    const std::string wolfFileName = WOLF_FILE_NAME;
-    std::string wolfFilePath = folderPath + "/" + wolfFileName;
 
-    std::srand(std::time(nullptr)); // Инициализируем генератор случайных чисел
-    int inactiveMoves = std::rand() % 10 + 1; // Случайное число от 1 до 10
-
-    std::ofstream wolfFile(wolfFilePath, std::ios::trunc); // Перезаписываем файл
-    if (wolfFile) {
-        wolfFile << "inactive moves: " << inactiveMoves << "\n";
-        logEvent("Event: Car hit wolf. Wolf inactive for " + std::to_string(inactiveMoves) + " moves.", folderPath);
-        return true;
-    }
-    return false;
-}
 bool SellWolfSkin(const std::string& folderPath, const std::string& commonFilePath) {
     const std::string wolfFileName = WOLF_FILE_NAME;
     std::string wolfFilePath = folderPath + "/" + wolfFileName;
@@ -500,11 +572,33 @@ bool SellWolfSkin(const std::string& folderPath, const std::string& commonFilePa
     return true;
 }
 
+int CarHitWolf(const std::string& folderPath, const std::string& commonFilePath,
+    double carMass, double carSpeed) {
+    double wolfMass = (g_wolfMass > 0) ? g_wolfMass : WolfMass(0.03);
+    double Ek = KineticEnergy(carMass, carSpeed);
+    double fatalEnergy = WolfFatalEnergy(wolfMass);
+    int inactiveMoves = HitInactiveMoves(Ek, fatalEnergy);
+
+    logEvent("Event: Car hit wolf. Ek = " + std::to_string(Ek) +
+        " J, p = " + std::to_string(Momentum(carMass, carSpeed)) +
+        " kg*m/s, wolf limit = " + std::to_string(fatalEnergy) + " J", folderPath);
+
+    if (inactiveMoves < 0) {                                 // фатальный исход
+        return SellWolfSkin(folderPath, commonFilePath) ? 2 : 0;
+    }
+
+    std::ofstream wolfFile(folderPath + "/" + WOLF_FILE_NAME, std::ios::trunc);
+    if (!wolfFile) return 0;
+    wolfFile << "inactive moves: " << inactiveMoves << "\n";
+    logEvent("Event: Car hit wolf. Wolf inactive for " + std::to_string(inactiveMoves) + " moves.", folderPath);
+    return 1;
+}
+
 extern "C" __declspec(dllexport) int ExecuteRandomEvent(
-    const std::string & folderPath,
-    const std::string & carFilePrefix,
-    const std::string & filePath,
-    double p1, double p2, double p3, double p4, double p5)
+    const std::string& folderPath,
+    const std::string& carFilePrefix,
+    const std::string& filePath,
+    double p1, double p2, double p3, double p4, double p5, double carMass = 1500.0, double carSpeed = 10.0)
 {
     if (!isWolfActive(folderPath)) {
         logEvent("Wolf inactive", folderPath);
@@ -534,10 +628,10 @@ extern "C" __declspec(dllexport) int ExecuteRandomEvent(
             return 3;
         else return i;
     case 4:
-        i = CarHitWolf(folderPath);
-        if (i)
-            return 4;
-        else return i;
+        i = CarHitWolf(folderPath, filePath, carMass, carSpeed);
+        if (i == 1) return 4;   // ушиб
+        if (i == 2) return 5;   // фатальный удар, шкура продана
+        return -1;
     case 5:
         i = SellWolfSkin(folderPath, filePath);
         if (i)
@@ -548,7 +642,7 @@ extern "C" __declspec(dllexport) int ExecuteRandomEvent(
     }
 }
 
-extern "C" __declspec(dllexport) bool isGroupTrainingComplete(bool** matrix, std::atomic<bool>*prepodAlive, int AMOUNT_OF_GR, int AMOUNT_OF_PR) {
+extern "C" __declspec(dllexport) bool isGroupTrainingComplete(bool** matrix, std::atomic<bool>* prepodAlive, int AMOUNT_OF_GR, int AMOUNT_OF_PR) {
     for (int i = 0; i < AMOUNT_OF_GR; ++i) {
         for (int j = 0; j < AMOUNT_OF_PR; ++j) {
             if (prepodAlive[j] && !matrix[i][j]) {
@@ -560,10 +654,13 @@ extern "C" __declspec(dllexport) bool isGroupTrainingComplete(bool** matrix, std
 }
 
 // Функция для действия "Сорвать занятие"
-extern "C" __declspec(dllexport) void disruptLesson(bool** matrix, std::atomic<bool>*prepodAlive, int prepod_id, int group_id) {
+extern "C" __declspec(dllexport) void disruptLesson(bool** matrix, std::atomic<bool>* prepodAlive, int prepod_id, int group_id, int distanceToLesson) {
     if (prepodAlive[prepod_id]) {
+        std::cout << "Волк пытается сорвать занятие";
         if (matrix[group_id][prepod_id]) {
-            std::cout << "Волк очищает занятие " + std::to_string(prepod_id + 1) + " преподавателя из памяти " + std::to_string(group_id + 1) + " группы" << std::endl;
+            int sleepTime = round(MultiplyerSleepTime / WolfSpeed(distanceToLesson));
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleepTime));
+            std::cout << "Волк очищает занятие " << std::to_string(prepod_id + 1) << " за " << sleepTime << "cекунд преподавателя из памяти " << std::to_string(group_id + 1) << " группы" << std::endl;
             matrix[group_id][prepod_id] = false;
         }
     }
@@ -573,8 +670,11 @@ extern "C" __declspec(dllexport) void disruptLesson(bool** matrix, std::atomic<b
 }
 
 // Функция для действия "украсть журнал посещаемости"
-extern "C" __declspec(dllexport) void stealAttendanceSheet(bool** matrix, std::atomic<bool>*prepodAlive, int prepod_id, const int AMOUNT_OF_GR) {
+extern "C" __declspec(dllexport) void stealAttendanceSheet(bool** matrix, std::atomic<bool>* prepodAlive, int prepod_id, const int AMOUNT_OF_GR, int distanceToJournal) {
     if (prepodAlive[prepod_id]) {
+        int sleepTime = round(MultiplyerSleepTime / WolfSpeed(distanceToJournal));
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepTime));
+        std::cout << "Спустя " << sleepTime << " секунд";
         std::cout << "Волк украл журнал посещаемости у " + std::to_string(prepod_id + 1) + " преподавателя " << std::endl;
 
         for (int i = 0; i < AMOUNT_OF_GR; i++)
@@ -588,16 +688,18 @@ extern "C" __declspec(dllexport) void stealAttendanceSheet(bool** matrix, std::a
 }
 
 // Функция для действия "запереть преподавателя"
-extern "C" __declspec(dllexport) void lockTeacher(std::atomic<bool>*prepodAlive, std::atomic<bool>*prepodLocked, int prepod_id, std::mutex * prepodLockMutex) {
+extern "C" __declspec(dllexport) void lockTeacher(std::atomic<bool>* prepodAlive, std::atomic<bool>* prepodLocked, int prepod_id, std::mutex* prepodLockMutex, int distanceToLockerRoom) {
     if (prepodAlive[prepod_id]) {
         prepodLockMutex[prepod_id].lock();
+        double wolfspeed = WolfSpeed(distanceToLockerRoom);
+        std::this_thread::sleep_for(std::chrono::milliseconds((long long)round(MultiplyerSleepTime / wolfspeed)));
 
-        std::cout << "Волк запирает преподавателя " + std::to_string(prepod_id + 1) + " в кабинете" << std::endl;
+        std::cout << "Волк запирает преподавателя " + std::to_string(prepod_id + 1) + " в кабинете" << " за " << round(MultiplyerSleepTime / wolfspeed) / 100 << " секунд" << std::endl;
         prepodLocked[prepod_id] = true;
 
         prepodLockMutex[prepod_id].unlock();
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(5000));
+        std::this_thread::sleep_for(std::chrono::milliseconds((long long)round(MultiplyerSleepTime / wolfspeed)));
 
         prepodLockMutex[prepod_id].lock();
 
@@ -612,7 +714,7 @@ extern "C" __declspec(dllexport) void lockTeacher(std::atomic<bool>*prepodAlive,
 }
 
 // Функция для действия "уничтожить университет"
-extern "C" __declspec(dllexport) void destroyUniversity(bool** matrix, std::atomic<bool>*prepodAlive, int const AMOUNT_OF_GR, int const AMOUNT_OF_PR, std::atomic<bool> simulationRunning) {
+extern "C" __declspec(dllexport) void destroyUniversity(bool** matrix, std::atomic<bool>* prepodAlive, int const AMOUNT_OF_GR, int const AMOUNT_OF_PR, std::atomic<bool> simulationRunning, int distanceToUniversity) {
     std::cout << "Волк уничтожает университет! Потому что он мстит ректору!" << std::endl;
 
     for (int i = 0; i < AMOUNT_OF_GR; i++) {
@@ -620,7 +722,8 @@ extern "C" __declspec(dllexport) void destroyUniversity(bool** matrix, std::atom
             matrix[i][j] = false;
         }
     }
-
+    int sleepTime = round(MultiplyerSleepTime / WolfSpeed(distanceToUniversity));
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleepTime));
     for (int i = 0; i < AMOUNT_OF_PR; i++) {
         prepodAlive[i].store(false);
     }
@@ -629,12 +732,15 @@ extern "C" __declspec(dllexport) void destroyUniversity(bool** matrix, std::atom
 }
 
 // Функция для действия "убить преподавателя"
-extern "C" __declspec(dllexport) void killPrepod(bool** matrix, std::atomic<bool>*prepodAlive, int prepod_id, int const AMOUNT_OF_GR, int const AMOUNT_OF_PR, std::
-    atomic<bool> simulationRunning) {
+extern "C" __declspec(dllexport) void killPrepod(bool** matrix, std::atomic<bool>* prepodAlive, int prepod_id, int const AMOUNT_OF_GR, int const AMOUNT_OF_PR, std::
+    atomic<bool> simulationRunning, int* distanceToPrepod) {
     if (prepodAlive[prepod_id]) {
-        std::cout << "Волк убивает преподавателя " + std::to_string(prepod_id + 1) << std::endl;
+        int sleepTime = round(MultiplyerSleepTime / WolfSpeed(distanceToPrepod[prepod_id]));
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepTime));
+        std::cout << "Волк убивает преподавателя " + std::to_string(prepod_id + 1) << " за " << sleepTime / 100 << " секунд" << std::endl;
 
         prepodAlive[prepod_id].store(false);
+        AddWolfMass(TEACHER_MASS, "преподаватель " + std::to_string(prepod_id + 1));
 
         for (int i = 0; i < AMOUNT_OF_GR; i++)
         {
